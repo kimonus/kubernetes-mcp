@@ -15,6 +15,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from src import log_pages
 from src.diagnostics import TOOL_SCHEMAS, call_diagnostic
 from src.metadata import SERVER_INSTRUCTIONS, server_info, tool_metadata
 
@@ -106,8 +107,11 @@ class Kubernetes:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect,
                                            urllib.request.HTTPSHandler(context=self.context))
         with opener.open(req, timeout=5) as response:
-            limit = MAX_OUTPUT if raw else MAX_API_JSON
+            large_log = raw and query and query.get("limitBytes") == log_pages.MAX_READ
+            limit = log_pages.MAX_READ if large_log else (MAX_OUTPUT if raw else MAX_API_JSON)
             data = response.read(limit + 1)
+        if large_log:
+            return data
         if raw:
             return LogText(data[:limit].decode("utf-8", errors="replace"), len(data) > limit)
         if len(data) > limit:
@@ -115,7 +119,7 @@ class Kubernetes:
         return json.loads(data)
 
 
-def call_tool(kube, namespaces, name, args, cluster_scoped=False):
+def call_tool(kube, namespaces, name, args, cluster_scoped=False, *, ident=None):
     if name not in TOOLS:
         raise InvalidInput("Unknown tool")
     if name in TOOL_SCHEMAS:
@@ -137,6 +141,9 @@ def call_tool(kube, namespaces, name, args, cluster_scoped=False):
                 if key == "type" and value not in ("Normal", "Warning"):
                     raise InvalidInput("Invalid event type")
                 filters[key] = value
+    if name in log_pages.LOG_TOOLS and isinstance(args, dict):
+        args = dict(args)
+        window, log_cursor = log_pages.options(args)
     validate(args, TOOLS[name], namespaces)
     if name == "list_namespaces":
         if "*" not in namespaces:
@@ -194,21 +201,38 @@ def call_tool(kube, namespaces, name, args, cluster_scoped=False):
         return {"events": [{k: e.get(k) for k in ("type", "reason", "message", "count", "lastTimestamp")}
                            for e in events.get("items", [])],
                 "truncated": bool(events.get("metadata", {}).get("continue"))}
-    query = {"container": args["container"], "tailLines": 200, "sinceSeconds": 3600,
-             "timestamps": "true", "limitBytes": MAX_OUTPUT}
+    query = {"container": args["container"], **window,
+             "timestamps": "true", "limitBytes": log_pages.MAX_READ}
     if name == "get_previous_logs":
         query["previous"] = "true"
+    if not log_pages.READ_SLOTS.acquire(blocking=False):
+        raise InvalidInput("Log reader busy")
     try:
-        logs = kube.get(root + "/pods/" + pod + "/log", query, raw=True)
+        path = root + "/pods/" + pod + "/log"
+        if log_cursor:
+            wider = {**query, "tailLines": min(100000, window["tailLines"] + log_pages.OVERLAP)}
+            logs = kube.get(path, wider, raw=True)
+            if len(logs) >= log_pages.MAX_READ:
+                del logs
+                logs = kube.get(path, query, raw=True)
+        else:
+            logs = kube.get(path, query, raw=True)
+        clipped = len(logs) >= log_pages.MAX_READ
+        # limitBytes can discard the newest records. Retry only the last
+        # line if the tail exceeds the read budget and signal the gap.
+        if clipped and window["tailLines"] > 1:
+            del logs
+            logs = kube.get(path, {**query, "tailLines": 1}, raw=True)
+        data = logs if isinstance(logs, bytes) else logs.encode()
+        return log_pages.page(data[:log_pages.MAX_READ], (name, args, window),
+                              log_cursor, ident, MAX_OUTPUT, clipped)
     except urllib.error.HTTPError as exc:
         if name == "get_previous_logs" and exc.code == 400:
             exc.close()
             return {"available": False}
         raise
-    # Kubernetes may return slightly less than limitBytes, so upstream truncation is unknown.
-    return {"available": True, "untrusted_log_text": str(logs),
-            "truncated": True if getattr(logs, "truncated", False) else None,
-            "upstream_limit_bytes": MAX_OUTPUT}
+    finally:
+        log_pages.READ_SLOTS.release()
 
 
 def schema(fields: dict[str, str]) -> dict[str, Any]:
@@ -234,6 +258,8 @@ def dispatch(message, kube, namespaces, cluster_scoped=False):
             input_schema = TOOL_SCHEMAS[n] if n in TOOL_SCHEMAS else schema(f)
             if n in ("list_pods", "list_namespaces", "list_all_pods", "list_namespace_events"):
                 input_schema["properties"]["continue"] = {"type": "string", "maxLength": 2048}
+            if n in log_pages.LOG_TOOLS:
+                input_schema["properties"].update(log_pages.OPTIONS)
             if n == "list_namespace_events":
                 input_schema["properties"].update({"reason": {"type": "string"}, "type": {"type": "string", "enum": ["Normal", "Warning"]}})
             definitions.append({"name": n, "inputSchema": input_schema, **tool_metadata(n)})
@@ -243,26 +269,7 @@ def dispatch(message, kube, namespaces, cluster_scoped=False):
             params = message.get("params") or {}
             if not isinstance(params, dict):
                 raise InvalidInput("Invalid parameters")
-            output = call_tool(kube, namespaces, params.get("name"), params.get("arguments", {}), cluster_scoped)
-            if "untrusted_log_text" in output:
-                original = output["untrusted_log_text"]
-                # Account for both JSON encodings, including escapes and the JSON-RPC envelope.
-                def fits(candidate):
-                    content = json.dumps(candidate, ensure_ascii=True)
-                    response = {"jsonrpc": "2.0", "id": ident, "result": {
-                        "content": [{"type": "text", "text": content}]}}
-                    return len(json.dumps(response).encode()) <= MAX_OUTPUT
-                if not fits(output):
-                    output["truncated"] = True
-                    low, high = 0, len(original)
-                    while low < high:
-                        middle = (low + high + 1) // 2
-                        output["untrusted_log_text"] = original[:middle]
-                        if fits(output):
-                            low = middle
-                        else:
-                            high = middle - 1
-                    output["untrusted_log_text"] = original[:low]
+            output = call_tool(kube, namespaces, params.get("name"), params.get("arguments", {}), cluster_scoped, ident=ident)
             content = json.dumps(output, ensure_ascii=True)
             if len(content.encode()) > MAX_OUTPUT:
                 raise InvalidInput("Result exceeds size limit")
