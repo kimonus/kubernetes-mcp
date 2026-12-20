@@ -239,7 +239,8 @@ class CoreTests(unittest.TestCase):
             result = call_tool(kube, {"allowed"}, "get_pod_logs",
                                {"namespace": "allowed", "pod": "pod", "container": "app"})
         self.assertTrue(result["truncated"])
-        self.assertEqual(len(result["untrusted_log_text"]), MAX_OUTPUT)
+        self.assertLess(len(result["untrusted_log_text"]), MAX_OUTPUT)
+        self.assertTrue(result["upstream_clipped"])
 
     def test_events_use_pod_uid(self):
         call_tool(self.kube, {"allowed"}, "get_pod_events", {"namespace": "allowed", "pod": "pod"})
