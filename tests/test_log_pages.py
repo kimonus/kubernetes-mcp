@@ -82,7 +82,7 @@ class LogPages(unittest.TestCase):
         self.assertEqual("".join(pages), line)
 
     def test_clipped_window_and_empty(self):
-        self.kube.get.side_effect = [b"a" * 1024, b"latest\n", b""]
+        self.kube.get.side_effect = [b"a" * 1025, b"latest\n", b""]
         with patch.object(log_pages, "MAX_READ", 1024):
             result = self.request()
             self.assertTrue(result["upstream_clipped"])
@@ -101,3 +101,29 @@ class LogPages(unittest.TestCase):
         self.assertTrue(self.data.endswith(joined))
         lines.extend([b"newer\n"] * 300)
         self.assertTrue(self.request(**{"continue": first["continue"]})["stale_cursor"])
+
+    def test_identical_prefix_before_tail(self):
+        lines = [(TIME + " " + "A" * 400 + str(i) + "\n").encode() for i in range(260)]
+        self.kube.get.side_effect = lambda path, query, raw: b"".join(lines[-query["tailLines"]:])
+        first = self.request()
+        second = self.request(**{"continue": first["continue"]})
+        self.assertIsNone(second["continue"])
+        joined = second["untrusted_log_text"] + first["untrusted_log_text"]
+        self.assertEqual(joined.encode(), b"".join(lines[-200:]))
+
+    def test_exact_limit_uses_sentinel(self):
+        self.kube.get.return_value = b"x" * 1024
+        with patch.object(log_pages, "MAX_READ", 1024):
+            result = self.request()
+        self.assertIsNone(result["upstream_clipped"])
+        self.assertEqual(result["untrusted_log_text"], "x" * 1024)
+        self.assertEqual(self.kube.get.call_args.args[1]["limitBytes"], 1025)
+
+    def test_last_line_fallback_can_continue(self):
+        line = b"x" * 70000 + b"\n"
+        self.kube.get.side_effect = lambda path, query, raw: line if query["tailLines"] == 1 else b"old\n" * 20000
+        with patch.object(log_pages, "MAX_READ", 75000):
+            first = self.request()
+            second = self.request(**{"continue": first["continue"]})
+        self.assertTrue(second["upstream_clipped"])
+        self.assertEqual((second["untrusted_log_text"] + first["untrusted_log_text"]).encode(), line)

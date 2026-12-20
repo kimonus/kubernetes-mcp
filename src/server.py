@@ -107,7 +107,7 @@ class Kubernetes:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect,
                                            urllib.request.HTTPSHandler(context=self.context))
         with opener.open(req, timeout=5) as response:
-            large_log = raw and query and query.get("limitBytes") == log_pages.MAX_READ
+            large_log = raw and query and query.get("limitBytes") == log_pages.MAX_READ + 1
             limit = log_pages.MAX_READ if large_log else (MAX_OUTPUT if raw else MAX_API_JSON)
             data = response.read(limit + 1)
         if large_log:
@@ -202,30 +202,32 @@ def call_tool(kube, namespaces, name, args, cluster_scoped=False, *, ident=None)
                            for e in events.get("items", [])],
                 "truncated": bool(events.get("metadata", {}).get("continue"))}
     query = {"container": args["container"], **window,
-             "timestamps": "true", "limitBytes": log_pages.MAX_READ}
+             "timestamps": "true", "limitBytes": log_pages.MAX_READ + 1}
     if name == "get_previous_logs":
         query["previous"] = "true"
     if not log_pages.READ_SLOTS.acquire(blocking=False):
         raise InvalidInput("Log reader busy")
     try:
         path = root + "/pods/" + pod + "/log"
-        if log_cursor:
-            wider = {**query, "tailLines": min(100000, window["tailLines"] + log_pages.OVERLAP)}
-            logs = kube.get(path, wider, raw=True)
-            if len(logs) >= log_pages.MAX_READ:
+        def read_page(params, *, retry_last=False):
+            logs = kube.get(path, params, raw=True)
+            clipped = len(logs) > log_pages.MAX_READ
+            # limitBytes can discard the newest records. Retry only the last
+            # line if the tail exceeds the read budget and signal the gap.
+            if clipped and params["tailLines"] > 1 and retry_last:
                 del logs
-                logs = kube.get(path, query, raw=True)
-        else:
-            logs = kube.get(path, query, raw=True)
-        clipped = len(logs) >= log_pages.MAX_READ
-        # limitBytes can discard the newest records. Retry only the last
-        # line if the tail exceeds the read budget and signal the gap.
-        if clipped and window["tailLines"] > 1:
-            del logs
-            logs = kube.get(path, {**query, "tailLines": 1}, raw=True)
-        data = logs if isinstance(logs, bytes) else logs.encode()
-        return log_pages.page(data[:log_pages.MAX_READ], (name, args, window),
-                              log_cursor, ident, MAX_OUTPUT, clipped)
+                logs = kube.get(path, {**params, "tailLines": 1}, raw=True)
+            data = logs if isinstance(logs, bytes) else logs.encode()
+            return log_pages.page(data[:log_pages.MAX_READ], (name, args, window),
+                                  log_cursor, ident, MAX_OUTPUT, clipped)
+
+        # Try the exact tail first. Older lines with the same timestamp and
+        # prefix should never make a stable window look stale.
+        result = read_page(query, retry_last=True)
+        if result.get("stale_cursor") and window["tailLines"] < 100000:
+            wider = {**query, "tailLines": min(100000, window["tailLines"] + log_pages.OVERLAP)}
+            return read_page(wider)
+        return result
     except urllib.error.HTTPError as exc:
         if name == "get_previous_logs" and exc.code == 400:
             exc.close()

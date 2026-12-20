@@ -49,9 +49,9 @@ or an authorization credential.
 
 The 64 KiB single-response budget includes escaping and JSON-RPC overhead to
 bound client context and wire costs. Use individual calls because batches share
-a smaller per-item budget. Upstream reads are separately capped at 10 MiB each,
+a smaller per-item budget. Upstream reads are capped at 10 MiB plus one overflow byte each,
 with two concurrent log readers. Large windows cost repeated API traffic.
-A full widened read retries the original window. A full original read retries
+A stale cursor triggers a wider tail retry. An overflowing initial read retries
 only the latest line where possible and sets `upstream_clipped: true`.
 Reduce the window in that case. A single record over the upstream cap can itself
 be incomplete. Kubernetes can stop slightly short of its byte limit, so null

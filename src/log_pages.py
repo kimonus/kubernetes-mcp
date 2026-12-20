@@ -81,7 +81,7 @@ def page(data, scope, cursor, ident, budget, clipped=False):
 
     last = data.rfind(b"\n", 0, max(0, end - 1)) + 1
     result: dict[str, Any] = {
-        "available": True, "upstream_limit_bytes": MAX_READ,
+        "available": True, "upstream_limit_bytes": MAX_READ + 1,
         "upstream_clipped": True if clipped else None,
         "last_timestamp": timestamp(data, last) if end else None,
         "ends_mid_line": bool(end and data[end - 1] != 10 and (end < len(data) or clipped)),
