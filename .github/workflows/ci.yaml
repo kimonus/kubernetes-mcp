@@ -39,6 +39,14 @@ jobs:
           if helm template test chart --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set tokenSecret=test --set allNamespaces=true --set 'namespaces[0]=test' >/dev/null 2>&1; then exit 1; fi
           if helm template test chart --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set authMode=cloudflare --set accessIssuer=https://example.cloudflareaccess.com --set accessAudience=example --set 'accessEmails[0]=user@example.invalid' --set 'namespaces[0]=test' >/dev/null 2>&1; then exit 1; fi
       - run: helm template test chart --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set tokenSecret=test --set 'namespaces[0]=test' > /dev/null
+      - name: Render and validate the NetworkPolicy settings
+        run: |
+          base=(--set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set tokenSecret=test --set 'namespaces[0]=test')
+          if helm template test chart "${base[@]}" | grep -q 'kind: NetworkPolicy'; then exit 1; fi
+          helm template test chart "${base[@]}" --set networkPolicy.enabled=true --set 'networkPolicy.ingressFrom[0].ipBlock.cidr=192.0.2.1/32' | grep -q 'kind: NetworkPolicy'
+          if helm template test chart "${base[@]}" --set networkPolicy.enabled=true >/dev/null 2>&1; then exit 1; fi
+          if helm template test chart "${base[@]}" --set networkPolicy.enabled=true --set-json 'networkPolicy.ingressFrom=[{}]' >/dev/null 2>&1; then exit 1; fi
+          if helm template test chart "${base[@]}" --set-string networkPolicy.enabled=false >/dev/null 2>&1; then exit 1; fi
       - run: docker build -t kubernetes-mcp:test .
       - run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c image --severity HIGH,CRITICAL --exit-code 1 kubernetes-mcp:test
   isolated-kubernetes:
@@ -71,7 +79,7 @@ jobs:
           test "$first" = "$second"
           printf 'Matching image manifest: %s\n' "$first"
   staging-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/read-only-kubernetes-mcp'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, isolated-kubernetes, reproducibility]
     runs-on: ubuntu-latest
     permissions:

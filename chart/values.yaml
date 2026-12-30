@@ -9,6 +9,11 @@ namespaces: []
 allNamespaces: false
 clusterScopedDiagnostics: false
 allowedOrigins: []
+# Ingress only; egress is not restricted. When enabled, only the listed NetworkPolicyPeer
+# entries (podSelector, namespaceSelector or ipBlock) may connect to port 8080.
+networkPolicy:
+  enabled: false
+  ingressFrom: []
 resources:
   requests:
     cpu: 50m

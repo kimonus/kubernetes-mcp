@@ -135,3 +135,26 @@ kubectl -n default port-forward svc/e2e-tls-kubernetes-mcp 18082:8080 > /tmp/kub
 forward_pid=$!
 python3 tests/kind_tls_client.py "$tls_dir/cert.pem"
 helm uninstall e2e-tls
+
+# Only the selected peer may connect once the NetworkPolicy is enabled.
+helm install e2e-netpol chart --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --set tokenSecret=mcp-e2e-token --set 'namespaces[0]=mcp-fixture' --set networkPolicy.enabled=true \
+  --set 'networkPolicy.ingressFrom[0].podSelector.matchLabels.mcp-client=allowed'
+kubectl -n default set image deployment/e2e-netpol-kubernetes-mcp server=kubernetes-mcp:e2e
+kubectl -n default rollout status deployment/e2e-netpol-kubernetes-mcp --timeout=120s
+verify_running_image e2e-netpol
+service_ip=$(kubectl -n default get service e2e-netpol-kubernetes-mcp -o jsonpath='{.spec.clusterIP}')
+# Any HTTP status proves the connection; a new pod may need a moment before the policy admits it.
+probe='for i in 1 2 3 4 5; do case $(wget -T 3 -O /dev/null "http://$0:8080/mcp" 2>&1) in *HTTP/1.*) echo reachable; exit 0;; esac; sleep 2; done; echo blocked'
+probe_result() {
+  local name=$1 labels=$2
+  kubectl -n default run "$name" --image=busybox:1.36 --restart=Never --labels="$labels" -- sh -c "$probe" "$service_ip" >/dev/null
+  kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=120s >/dev/null
+  kubectl -n default logs "$name"
+}
+allowed=$(probe_result netpol-allowed mcp-client=allowed)
+denied=$(probe_result netpol-denied mcp-client=other)
+printf 'allowed peer: %s; other peer: %s\n' "$allowed" "$denied"
+[[ $allowed == reachable && $denied == blocked ]]
+helm uninstall e2e-netpol
+if kubectl -n default get networkpolicy e2e-netpol-kubernetes-mcp --ignore-not-found -o name | grep -q .; then exit 1; fi
