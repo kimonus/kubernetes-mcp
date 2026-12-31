@@ -28,7 +28,7 @@ Set `networkPolicy.enabled: true` and list the allowed peers in `networkPolicy.i
 
 Policies are additive. If any other policy in the namespace also selects this pod, for example an allow-all or same-namespace ingress rule, the pod admits the union of both, and this setting narrows nothing. The plugin may also admit traffic from the pod's own node.
 
-Separate list items are alternatives (OR). `namespaceSelector` and `podSelector` in one item must both match (AND). The chart rejects empty or unknown selector fields, a lone `podSelector: {}`, an empty `namespaceSelector` and a `/0` prefix. It cannot judge how broad other values are: `NotIn`, `DoesNotExist` or a short prefix can still admit almost everything. A `networkPolicy: null` in a values file is the same as leaving it out, so the policy is not created, and an upgrade removes one created earlier.
+Separate list items are alternatives (OR). `namespaceSelector` and `podSelector` in one item must both match (AND). The chart rejects empty or unknown selector fields, a lone `podSelector: {}`, an empty `namespaceSelector` and a `/0` prefix. It cannot judge how broad other values are: `Exists`, `NotIn`, `DoesNotExist` or a short prefix can still admit almost every pod or address, or all of them. A `networkPolicy: null` in a values file is the same as leaving it out, so the policy is not created, and an upgrade removes one created earlier.
 
 Before enabling it on a live route:
 

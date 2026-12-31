@@ -178,5 +178,6 @@ netpol_helm upgrade e2e-netpol chart --reuse-values --set networkPolicy.enabled=
 expect default netpol-disabled mcp-client=other reachable
 netpol_helm rollback e2e-netpol 2
 expect default netpol-rolled-back mcp-client=other blocked
+expect default netpol-rolled-back-allowed mcp-client=allowed reachable
 helm uninstall e2e-netpol
 if kubectl -n default get networkpolicy "$release" --ignore-not-found -o name | grep -q .; then exit 1; fi
