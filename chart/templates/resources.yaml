@@ -2,6 +2,13 @@
 {{- if not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.image) }}{{ fail "image must be pinned by sha256 digest" }}{{ end }}
 {{- if not (kindIs "bool" .Values.allNamespaces) }}{{ fail "allNamespaces must be a boolean" }}{{ end }}
 {{- if not (kindIs "bool" .Values.clusterScopedDiagnostics) }}{{ fail "clusterScopedDiagnostics must be a boolean" }}{{ end }}
+{{- /* Absent after an upgrade with --reuse-values from a release without this setting. */}}
+{{- $networkPolicy := .Values.networkPolicy | default (dict "enabled" false) }}
+{{- if not (kindIs "bool" $networkPolicy.enabled) }}{{ fail "networkPolicy.enabled must be a boolean" }}{{ end }}
+{{- if $networkPolicy.enabled }}
+{{- if not $networkPolicy.ingressFrom }}{{ fail "networkPolicy.ingressFrom must list at least one peer" }}{{ end }}
+{{- range $networkPolicy.ingressFrom }}{{ if not . }}{{ fail "an empty networkPolicy peer is not allowed" }}{{ end }}{{ end }}
+{{- end }}
 {{- if not (has .Values.authMode (list "bearer" "cloudflare")) }}{{ fail "invalid authMode" }}{{ end }}
 {{- if and (eq .Values.authMode "bearer") (not .Values.tokenSecret) }}{{ fail "tokenSecret is required for bearer mode" }}{{ end }}
 {{- if and (eq .Values.authMode "cloudflare") (or (not .Values.accessIssuer) (not .Values.accessAudience) (not .Values.accessEmails)) }}{{ fail "Cloudflare issuer, audience and emails are required" }}{{ end }}
@@ -98,6 +105,22 @@ spec:
   selector: {app.kubernetes.io/instance: {{ .Release.Name | quote }}, app.kubernetes.io/name: kubernetes-mcp}
   ports:
     - {name: http, port: 8080, targetPort: http}
+{{- if $networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-kubernetes-mcp
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/instance: {{ .Release.Name | quote }}, app.kubernetes.io/name: kubernetes-mcp}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- toYaml $networkPolicy.ingressFrom | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+{{- end }}
 {{- if .Values.allNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

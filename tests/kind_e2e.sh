@@ -135,3 +135,49 @@ kubectl -n default port-forward svc/e2e-tls-kubernetes-mcp 18082:8080 > /tmp/kub
 forward_pid=$!
 python3 tests/kind_tls_client.py "$tls_dir/cert.pem"
 helm uninstall e2e-tls
+
+# Only the selected peers may connect while the NetworkPolicy is enabled. The release starts from
+# a chart without the setting, so the upgrade also covers --reuse-values from an older release.
+old_chart=$(mktemp -d)
+cp -r chart/. "$old_chart"
+sed -i '/^# Ingress only/,/^  ingressFrom: \[\]$/d' "$old_chart/values.yaml"
+if grep -q networkPolicy "$old_chart/values.yaml"; then exit 1; fi
+release=e2e-netpol-kubernetes-mcp
+# Client-side apply, so that replacing the placeholder image again does not conflict.
+netpol_helm() {
+  helm "$@" --server-side=false
+  kubectl -n default set image "deployment/$release" server=kubernetes-mcp:e2e
+  kubectl -n default rollout status "deployment/$release" --timeout=120s
+  sleep 5  # let the network plugin apply the change
+}
+netpol_helm install e2e-netpol "$old_chart" --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --set tokenSecret=mcp-e2e-token --set 'namespaces[0]=mcp-fixture'
+rm -r "$old_chart"
+verify_running_image e2e-netpol
+service_ip=$(kubectl -n default get service "$release" -o jsonpath='{.spec.clusterIP}')
+# Any HTTP status proves the connection; a new pod may need a moment before the policy admits it.
+probe='for i in 1 2 3 4 5; do case $(wget -T 3 -O /dev/null "http://$0:8080/mcp" 2>&1) in *HTTP/1.*) echo reachable; exit 0;; esac; sleep 2; done; echo blocked'
+expect() {
+  local namespace=$1 name=$2 labels=$3 wanted=$4 result
+  kubectl -n "$namespace" run "$name" --image=busybox:1.36 --restart=Never --labels="$labels" -- sh -c "$probe" "$service_ip" >/dev/null
+  kubectl -n "$namespace" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=120s >/dev/null
+  result=$(kubectl -n "$namespace" logs "$name")
+  printf '%s: %s (expected %s)\n' "$name" "$result" "$wanted"
+  [[ $result == "$wanted" ]]
+}
+expect default netpol-control mcp-client=other reachable
+netpol_helm upgrade e2e-netpol chart --reuse-values --set networkPolicy.enabled=true \
+  --set 'networkPolicy.ingressFrom[0].podSelector.matchLabels.mcp-client=allowed' \
+  --set 'networkPolicy.ingressFrom[1].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=mcp-denied' \
+  --set 'networkPolicy.ingressFrom[1].podSelector.matchLabels.mcp-client=remote'
+expect default netpol-allowed mcp-client=allowed reachable
+expect default netpol-denied mcp-client=other blocked
+expect mcp-denied netpol-remote mcp-client=remote reachable
+expect mcp-denied netpol-remote-denied mcp-client=other blocked
+netpol_helm upgrade e2e-netpol chart --reuse-values --set networkPolicy.enabled=false
+expect default netpol-disabled mcp-client=other reachable
+netpol_helm rollback e2e-netpol 2
+expect default netpol-rolled-back mcp-client=other blocked
+expect default netpol-rolled-back-allowed mcp-client=allowed reachable
+helm uninstall e2e-netpol
+if kubectl -n default get networkpolicy "$release" --ignore-not-found -o name | grep -q .; then exit 1; fi

@@ -9,6 +9,12 @@ namespaces: []
 allNamespaces: false
 clusterScopedDiagnostics: false
 allowedOrigins: []
+# Ingress only; egress is not restricted. Allows the listed NetworkPolicyPeer entries to reach
+# port 8080. Policies are additive: another policy selecting this pod can allow more.
+# See docs/operations.md before enabling it.
+networkPolicy:
+  enabled: false
+  ingressFrom: []
 resources:
   requests:
     cpu: 50m

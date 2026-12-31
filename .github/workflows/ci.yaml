@@ -39,6 +39,29 @@ jobs:
           if helm template test chart --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set tokenSecret=test --set allNamespaces=true --set 'namespaces[0]=test' >/dev/null 2>&1; then exit 1; fi
           if helm template test chart --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set authMode=cloudflare --set accessIssuer=https://example.cloudflareaccess.com --set accessAudience=example --set 'accessEmails[0]=user@example.invalid' --set 'namespaces[0]=test' >/dev/null 2>&1; then exit 1; fi
       - run: helm template test chart --set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set tokenSecret=test --set 'namespaces[0]=test' > /dev/null
+      - name: Render and validate the NetworkPolicy settings
+        run: |
+          base=(--set image=example.invalid/test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --set tokenSecret=test --set 'namespaces[0]=test')
+          render() { helm template test chart "${base[@]}" "$@"; }
+          peers() { render --set networkPolicy.enabled=true --set-json "networkPolicy.ingressFrom=$1"; }
+          if render | grep -q 'kind: NetworkPolicy'; then exit 1; fi
+          # An upgrade with --reuse-values from an older release has no such key.
+          render --set networkPolicy=null >/dev/null
+          for good in '[{"ipBlock":{"cidr":"192.0.2.1/32"}}]' '[{"podSelector":{"matchLabels":{"a":"b"}}}]' \
+            '[{"namespaceSelector":{"matchLabels":{"a":"b"}},"podSelector":{}}]'; do
+            out=$(peers "$good")
+            grep -q 'kind: NetworkPolicy' <<<"$out"
+            grep -qF '{protocol: TCP, port: 8080}' <<<"$out"
+          done
+          for bad in '[]' '[{}]' '[{"podSelector":{}}]' '[{"podSelector":{"matchLabels":{}}}]' \
+            '[{"podSelector":{"matchLabels":null}}]' '[{"namespaceSelector":{}}]' \
+            '[{"namespaceSelector":{"matchExpressions":[]}}]' '[{"namespaceSelector":null,"podSelector":{"matchLabels":{"a":"b"}}}]' \
+            '[{"podSelector":{"matchLabel":{"a":"b"}}}]' '[{"ipBlock":{"cidr":"0.0.0.0/0"}}]' '[{"ipBlock":{"cidr":"::/0"}}]'; do
+            if peers "$bad" >/dev/null 2>&1; then echo "accepted: $bad"; exit 1; fi
+          done
+          for bad in networkPolicy=false 'networkPolicy=[]' networkPolicy.enable=true 'networkPolicy.enabled="false"'; do
+            if render --set-json "$bad" >/dev/null 2>&1; then echo "accepted: $bad"; exit 1; fi
+          done
       - run: docker build -t kubernetes-mcp:test .
       - run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c image --severity HIGH,CRITICAL --exit-code 1 kubernetes-mcp:test
   isolated-kubernetes:
@@ -71,7 +94,7 @@ jobs:
           test "$first" = "$second"
           printf 'Matching image manifest: %s\n' "$first"
   staging-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/read-only-kubernetes-mcp'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, isolated-kubernetes, reproducibility]
     runs-on: ubuntu-latest
     permissions:
