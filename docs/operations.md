@@ -24,15 +24,20 @@ Install in a staging namespace and test an anonymous request, a valid authorized
 
 ## Network policy
 
-Set `networkPolicy.enabled: true` and list the allowed peers in `networkPolicy.ingressFrom`, using the Kubernetes `NetworkPolicyPeer` form. Only those peers can then reach TCP port 8080. Egress is not restricted. Keep real selectors and addresses in the private values file.
+Set `networkPolicy.enabled: true` and list the allowed peers in `networkPolicy.ingressFrom`, using the Kubernetes `NetworkPolicyPeer` form. The policy allows those peers to reach TCP port 8080 and nothing else. Egress is not restricted. Keep real selectors and addresses in the private values file.
+
+Policies are additive. If any other policy in the namespace also selects this pod, for example an allow-all or same-namespace ingress rule, the pod admits the union of both, and this setting narrows nothing. The plugin may also admit traffic from the pod's own node.
+
+Separate list items are alternatives (OR). `namespaceSelector` and `podSelector` in one item must both match (AND). The chart rejects empty or unknown selector fields, a lone `podSelector: {}`, an empty `namespaceSelector` and a `/0` prefix. It cannot judge how broad other values are: `NotIn`, `DoesNotExist` or a short prefix can still admit almost everything. A `networkPolicy: null` in a values file is the same as leaving it out, so the policy is not created, and an upgrade removes one created earlier.
 
 Before enabling it on a live route:
 
+- List the other NetworkPolicies in the namespace and check whether any selects this pod.
 - Confirm that the cluster's network plugin enforces NetworkPolicy. Without enforcement the object is accepted and has no effect.
-- Find out how the connector's traffic arrives. A connector that uses the host network cannot be matched by `podSelector` or `namespaceSelector`; it needs an `ipBlock` for the source address the service actually sees, which depends on the network plugin. Traffic from the pod's own node may be admitted regardless of the policy, so a host-network workload on that node can still connect.
+- Find out how the connector's traffic arrives. A connector that uses the host network commonly cannot be matched by `podSelector` or `namespaceSelector` and needs an `ipBlock` for the source address the service sees; behaviour depends on the network plugin. Some, such as Cilium by default, do not match node or pod addresses with `ipBlock` and need their own setting or policy type. An `ipBlock` for a node address admits every host-network process on that node, not only the connector. Traffic from the pod's own node may be admitted regardless of the policy.
 - Try the peers in a non-production release first. A wrong peer cuts off the hosted route. To revert, set `networkPolicy.enabled: false` and upgrade, or roll back to the previous release revision.
 
-The isolated kind job checks that a labelled peer connects and another pod does not. It does not test an `ipBlock` or a host-network connector.
+The isolated kind job checks that labelled peers connect and another pod does not, and that disabling and rolling back take effect. It does not test an `ipBlock` or a host-network connector.
 
 ## Rollback
 
